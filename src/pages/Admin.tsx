@@ -12,6 +12,8 @@ import { fetchAdminHealth, listenerUrl, readPhoneLink, savePhoneLink, usesPlainL
 import LiveDashboard from '../components/LiveDashboard';
 import PreflightCard from '../components/PreflightCard';
 import AiStyleCard from '../components/AiStyleCard';
+import AiServicesCard from '../components/AiServicesCard';
+import { serviceOf, serviceSpeaks } from '../lib/aiServices';
 import { realtimeTranslationService } from '../lib/RealtimeTranslationService';
 import RecordingsCard from '../components/RecordingsCard';
 import './Admin.css';
@@ -242,10 +244,12 @@ export default function Admin() {
     const setupProblem = Boolean(health && (health.sfu !== 'ready' || health.sfuError || health.portMode === 'range'
         || health.addressDrift || !health.secureStorageAvailable || health.certificate.error || health.listenerPortError));
     const languagesProblem = Object.values(settings.languageChecks ?? {}).some((check) => Boolean(check?.problem));
+    // A channel set to an AI service that cannot speak its language would fail when it starts.
+    const aiServiceProblem = settings.languages.some((language) => !serviceSpeaks(serviceOf(language), language, settings));
     const tabs: { id: AdminTab; icon: LucideIcon; label: string; alert: 'danger' | 'warning' | null }[] = [
         { id: 'service', icon: Radio, label: t('admin_tab_service'), alert: null },
         { id: 'languages', icon: Languages, label: t('admin_tab_languages'), alert: languagesProblem ? 'warning' : null },
-        { id: 'ai', icon: Sparkles, label: t('admin_tab_ai'), alert: settings.aiBalance?.level === 'empty' ? 'danger' : settings.aiBalance?.level === 'low' ? 'warning' : null },
+        { id: 'ai', icon: Sparkles, label: t('admin_tab_ai'), alert: settings.aiBalance?.level === 'empty' || aiServiceProblem ? 'danger' : settings.aiBalance?.level === 'low' ? 'warning' : null },
         { id: 'recordings', icon: CircleDot, label: t('admin_tab_recordings'), alert: null },
         { id: 'setup', icon: Settings, label: t('admin_tab_setup'), alert: setupProblem ? 'danger' : null },
     ];
@@ -528,6 +532,7 @@ export default function Admin() {
                     </section>
 
                     <section {...panel('ai')}>
+                        <AiServicesCard settings={settings} />
                         <div className="card fade-in">
                             <div className="card-header"><Cpu size={20} /><h3>{t('openai_translation')}</h3></div>
                             <p className="text-muted">{t('openai_billing_hint')}</p>

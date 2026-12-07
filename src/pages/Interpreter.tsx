@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, Cpu, Mic, MicOff, Pause, Play, Radio, RefreshCw, ShieldAlert, Square } from 'lucide-react';
 import { SYSTEM_AUDIO_DEVICE_ID, voiceService } from '../lib/VoiceService';
-import { settingsService, type AdminSettings, type AppSettings } from '../lib/SettingsService';
+import { settingsService, type AdminSettings, type AiService, type AppSettings } from '../lib/SettingsService';
+import { SERVICE_LABELS, serviceConfigured, serviceOf } from '../lib/aiServices';
 import { realtimeTranslationService, type TranslationUpdate } from '../lib/RealtimeTranslationService';
 import { intlLocale, useTranslation } from '../lib/i18n';
 import { clearAlerts, raiseAlert } from '../lib/alerts';
@@ -111,6 +112,17 @@ export default function Interpreter() {
         () => languages.filter((language) => language.id !== sourceChannelId),
         [languages, sourceChannelId],
     );
+    // Services the chosen (or, before choosing, the offered) channels need a key for.
+    const missingKeys = useMemo(() => {
+        const chosen = targetCandidates.filter((language) => targetIds.has(language.id));
+        const byService = new Map<AiService, string[]>();
+        for (const language of chosen.length ? chosen : targetCandidates) {
+            const service = serviceOf(admin?.languages.find((channel) => channel.id === language.id) ?? language);
+            if (serviceConfigured(admin, service)) continue;
+            byService.set(service, [...(byService.get(service) ?? []), language.name]);
+        }
+        return [...byService].map(([service, names]) => ({ service, channels: names.join(', ') }));
+    }, [admin, targetCandidates, targetIds]);
 
     useEffect(() => {
         if (!isDesktopApp) return;
@@ -268,8 +280,10 @@ export default function Interpreter() {
                     ? `${t('on_air')}: ${languageName(humanChannelId)} · ${t('role_original')}: ${languageName(originalTarget)}`
                     : `${t('on_air')}: ${languageName(humanChannelId)}`);
             } else {
-                const source = languages.find((language) => language.id === sourceChannelId);
-                const targetLanguages = languages.filter((language) => targetIds.has(language.id) && language.id !== sourceChannelId);
+                // The operator's copy of the channels carries each one's AI service and word list.
+                const channels = admin?.languages ?? languages;
+                const source = channels.find((language) => language.id === sourceChannelId);
+                const targetLanguages = channels.filter((language) => targetIds.has(language.id) && language.id !== sourceChannelId);
                 if (!source || !targetLanguages.length) throw new Error(t('choose_source_target'));
                 await realtimeTranslationService.start(source, targetLanguages, selectedMic, setStatus, updateTranscript, setListeners, {
                     floorChannel, onPaused: (paused) => setAiPaused(paused),
@@ -386,7 +400,9 @@ export default function Interpreter() {
                 ) : (
                     <>
                         <div className="glass-panel" style={{ padding: '1rem', margin: '1rem 0' }}>
-                            {!admin?.openaiConfigured && <p style={{ color: 'var(--danger)' }}><ShieldAlert size={16} /> {t('openai_key_missing')}</p>}
+                            {missingKeys.map(({ service, channels }) => (
+                                <p key={service} style={{ color: 'var(--danger)' }}><ShieldAlert size={16} /> {t('ai_service_key_missing', { service: SERVICE_LABELS[service], channels })}</p>
+                            ))}
                             <p className="text-muted">{t('ai_mode_hint')}</p>
                         </div>
                         <label>{t('source_lang')}</label>
@@ -400,7 +416,7 @@ export default function Interpreter() {
                                     const next = new Set(previous);
                                     if (next.has(language.id)) next.delete(language.id); else next.add(language.id);
                                     return next;
-                                })}>{language.name}</button>
+                                })}>{language.name}<small className="channel-service">{SERVICE_LABELS[serviceOf(admin?.languages.find((channel) => channel.id === language.id) ?? language)]}</small></button>
                             ))}
                         </div>
                         <label className="checkbox-row mt-4">

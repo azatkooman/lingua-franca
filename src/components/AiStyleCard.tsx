@@ -51,7 +51,7 @@ export default function AiStyleCard({ settings }: { settings: AdminSettings }) {
             <p className="text-muted">{t('ai_style_hint')}</p>
             {message && <p className="text-muted" role="status">{message}</p>}
 
-            <label htmlFor="ai-voice">{t('ai_voice_label')}</label>
+            <label htmlFor="ai-voice">{t('ai_voice_openai_only')}</label>
             <select id="ai-voice" className="custom-select" value={settings.aiVoice} disabled={busy}
                 onChange={(event) => void run(() => settingsService.setAiStyle({ aiVoice: event.target.value }), t('ai_style_saved'))}>
                 {AI_VOICES.map((name, index) => (

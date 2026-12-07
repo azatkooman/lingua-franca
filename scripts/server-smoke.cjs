@@ -28,9 +28,24 @@ const { zip } = require('./test-zip.cjs');
 const openaiCalls = [];
 // Set to an OpenAI error body to make the next GPT-Live session request fail with it.
 let openaiRefusal = null;
+// Gemini and DeepL are not contacted either. Their REST calls are answered here; their
+// streams go to a local WebSocket server (fakeStreams, below) that plays the service.
+const serviceCalls = [];
+let fakeStreamPort = 0;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init = {}) => {
-    if (!String(url).startsWith('https://api.openai.com/')) return realFetch(url, init);
+    const address = String(url);
+    const answer = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    if (address.startsWith('https://gemini.smoke/') || address.startsWith('https://deepl.smoke/')) {
+        const { host, pathname, search } = new URL(address);
+        serviceCalls.push({ host, method: init.method || 'GET', path: pathname + search, headers: init.headers || {}, body: init.body ? JSON.parse(init.body) : null });
+        if (host === 'gemini.smoke') return answer({ name: 'models/gemini-4-live-translate' });
+        if (pathname === '/v3/voice/realtime') return answer({ session_id: 's', streaming_url: `ws://127.0.0.1:${fakeStreamPort}/deepl`, token: 'deepl-token' });
+        if (pathname === '/v3/glossaries' && init.method === 'POST') return answer({ glossary_id: 'glossary-smoke', ready: true }, 201);
+        if (pathname === '/v3/glossaries') return answer({ glossaries: [] });
+        return answer({ speech_to_speech_minutes_count: 1 });
+    }
+    if (!address.startsWith('https://api.openai.com/')) return realFetch(url, init);
     openaiCalls.push({ url: String(url), body: init.body ? JSON.parse(init.body) : null });
     if (openaiRefusal && String(url).endsWith('/v1/live/sessions')) {
         const refusal = openaiRefusal;
@@ -137,6 +152,31 @@ const started = (async () => {
         console.error(`Port ${port} is already in use, probably by a running copy of Lingua Franca. Close it and run the smoke test again: it changes settings and must never run against a real app.`);
         process.exit(1);
     }
+    // Stands in for Gemini's and DeepL's streams. Gemini answers the setup, then each chunk of
+    // speech with a little translated audio and a caption; DeepL does the same in its own form.
+    const { WebSocketServer } = require('ws');
+    const fakeStreams = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+    await new Promise((resolve) => fakeStreams.once('listening', resolve));
+    fakeStreamPort = fakeStreams.address().port;
+    fakeStreams.on('connection', (socket, request) => {
+        const entry = { url: request.url, received: [] };
+        streamConnections.push(entry);
+        socket.on('message', (data) => {
+            const message = JSON.parse(String(data));
+            entry.received.push(message);
+            if (message.setup) socket.send(JSON.stringify({ setupComplete: {} }));
+            if (message.realtimeInput) {
+                socket.send(JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: 'AQACAA==' } }] }, outputTranscription: { text: 'Hello' } } }));
+            }
+            if (message.source_media_chunk) {
+                socket.send(JSON.stringify({ target_transcript_update: { language: 'ru', concluded: [{ text: 'Привет' }], tentative: [] } }));
+                socket.send(JSON.stringify({ target_media_chunk: { language: 'ru', content_type: 'audio/pcm;encoding=s16le;rate=24000', data: ['AQACAA=='], duration: 1 } }));
+            }
+        });
+    });
+    process.env.LINGUA_FRANCA_GEMINI_URL = `ws://127.0.0.1:${fakeStreamPort}/gemini`;
+    process.env.LINGUA_FRANCA_GEMINI_REST = 'https://gemini.smoke';
+    process.env.LINGUA_FRANCA_DEEPL_API = 'https://deepl.smoke';
     require(path.join(__dirname, '..', 'main.cjs'));
     markReady();
 })();
@@ -146,6 +186,8 @@ const BASE = 'http://127.0.0.1:4174';
 const LISTENER_BASE = 'http://127.0.0.1:4175';
 const results = [];
 const sockets = [];
+// What the stand-in Gemini and DeepL streams received.
+const streamConnections = [];
 let failures = 0;
 
 const check = async (name, fn) => {
@@ -704,6 +746,94 @@ async function run() {
         return 'live/sessions with the offer, voice and notes';
     });
 
+    await check('Gemini and DeepL are reached through this server, which keeps their keys', async () => {
+        const WebSocket = require('ws');
+        const { body: before } = await json('/api/admin/settings', { headers: authed(token) });
+        const [first, second] = before.languages;
+        const patch = (body) => json('/api/admin/settings', { method: 'PATCH', headers: authed(token), body: JSON.stringify(body) });
+        // Opens the relay and collects what comes back until it closes or `until` is met.
+        const relay = (query, { auth = token, speak = false, until = () => false } = {}) => new Promise((resolve) => {
+            const params = new URLSearchParams({ ...query, ...(auth ? { token: auth } : {}) });
+            const socket = new WebSocket(`ws://127.0.0.1:4174/api/realtime/relay?${params}`);
+            const messages = [];
+            const done = (status) => { clearTimeout(timer); socket.terminate(); resolve({ status, messages }); };
+            const timer = setTimeout(() => done('timeout'), 5000);
+            socket.on('unexpected-response', (_request, response) => done(response.statusCode));
+            socket.on('error', () => undefined);
+            socket.on('message', (data) => {
+                const message = JSON.parse(String(data));
+                messages.push(message);
+                if (message.type === 'ready' && speak) socket.send(Buffer.alloc(3200));
+                if (until(messages)) done('done');
+            });
+            socket.on('close', () => done('closed'));
+        });
+        try {
+            assert.equal((await relay({ service: 'gemini', target: first.id }, { auth: '' })).status, 401, 'operators only');
+            assert.equal((await relay({ service: 'gemini', target: first.id }, { auth: 'wrong' })).status, 401);
+            // The service and word list are the operator's, never sent to phones.
+            const saved = await patch({ languages: [
+                { ...first, aiService: 'gemini', aiTerms: 'Иисус = Jesus' },
+                { ...second, aiService: 'deepl', aiTerms: 'Jesus = Иисус\nhalf a line' },
+            ] });
+            assert.deepEqual(saved.body.languages.map((language) => language.aiService), ['gemini', 'deepl']);
+            const { body: phones } = await json('/api/settings');
+            assert.equal(phones.languages.some((language) => 'aiService' in language || 'aiTerms' in language), false);
+            const noKey = await relay({ service: 'gemini', source: second.id, target: first.id });
+            assert.equal(noKey.messages[0]?.code, 'no_key');
+            assert.equal((await patch({ geminiApiKey: 'gemini-smoke', deeplApiKey: 'deepl-smoke' })).status, 200);
+            const { body: keys } = await json('/api/admin/settings', { headers: authed(token) });
+            assert.deepEqual([keys.geminiConfigured, keys.deeplConfigured], [true, true]);
+            assert.equal(JSON.stringify(keys).includes('gemini-smoke'), false, 'keys are never sent back');
+
+            // Gemini: the key stays here, the setup names the language and the word list.
+            const gemini = await relay({ service: 'gemini', source: second.id, target: first.id }, {
+                speak: true, until: (messages) => messages.some((message) => message.type === 'audio') && messages.some((message) => message.type === 'transcript'),
+            });
+            assert.equal(gemini.status, 'done', JSON.stringify(gemini.messages));
+            const geminiStream = streamConnections.find((entry) => entry.url.startsWith('/gemini'));
+            assert.equal(geminiStream.url, '/gemini?key=gemini-smoke');
+            const setup = geminiStream.received[0].setup;
+            assert.equal(setup.generationConfig.translationConfig.targetLanguageCode, 'en');
+            assert.match(setup.systemInstruction.parts[0].text, /"Иисус" → "Jesus"/);
+            assert.equal(geminiStream.received[1].realtimeInput.audio.mimeType, 'audio/pcm;rate=16000');
+            assert.deepEqual(gemini.messages.find((message) => message.type === 'audio'), { type: 'audio', rate: 24000, data: 'AQACAA==' });
+            assert.deepEqual(gemini.messages.find((message) => message.type === 'transcript'), { type: 'transcript', kind: 'output', concluded: 'Hello', tentative: '' });
+
+            // DeepL: a glossary from the word list, then a session with it.
+            const deepl = await relay({ service: 'deepl', source: first.id, target: second.id }, {
+                speak: true, until: (messages) => messages.some((message) => message.type === 'audio'),
+            });
+            assert.equal(deepl.status, 'done', JSON.stringify(deepl.messages));
+            const glossary = serviceCalls.find((call) => call.path === '/v3/glossaries' && call.method === 'POST');
+            assert.deepEqual(glossary.body.dictionaries, [{ source_lang: 'en', target_lang: 'ru', entries: 'Jesus\tИисус', entries_format: 'tsv' }]);
+            const session = serviceCalls.find((call) => call.path === '/v3/voice/realtime');
+            assert.equal(session.headers.Authorization, 'DeepL-Auth-Key deepl-smoke');
+            assert.deepEqual([session.body.source_language, session.body.target_media_languages, session.body.glossary_ids], ['en', ['ru'], ['glossary-smoke']]);
+            assert.equal(streamConnections.find((entry) => entry.url.startsWith('/deepl')).url, '/deepl?token=deepl-token');
+            assert.deepEqual(deepl.messages.find((message) => message.type === 'transcript'), { type: 'transcript', kind: 'output', concluded: 'Привет', tentative: '' });
+
+            // Admin's Test button, and the pre-service check, which opens no session.
+            const tested = await json('/api/admin/ai-test', { method: 'POST', headers: authed(token), body: JSON.stringify({ service: 'gemini' }) });
+            assert.deepEqual([tested.status, tested.body.ok], [200, true]);
+            const { body: preflight } = await json('/api/admin/preflight', { headers: authed(token) });
+            const status = (id) => preflight.checks.find((entry) => entry.id === id)?.status;
+            assert.deepEqual([status('gemini'), status('deepl'), status('ai_services')], ['ok', 'ok', undefined]);
+            assert.ok(serviceCalls.some((call) => call.path === '/v1beta/models/gemini-4-live-translate' && call.headers['x-goog-api-key'] === 'gemini-smoke'));
+
+            // A channel set to a service that cannot speak its language is refused, and flagged.
+            await patch({ languages: [{ ...first, aiService: 'deepl', code: 'kk', name: 'Қазақша' }, { ...second, aiService: 'deepl' }] });
+            const refused = await relay({ service: 'deepl', source: second.id, target: first.id });
+            assert.equal(refused.messages[0]?.code, 'unsupported');
+            assert.match(refused.messages[0]?.message, /DeepL cannot speak Қазақша/);
+            const { body: flagged } = await json('/api/admin/preflight', { headers: authed(token) });
+            assert.equal(flagged.checks.find((entry) => entry.id === 'ai_services')?.status, 'fail');
+        } finally {
+            await patch({ languages: before.languages.map(({ activePeerId: _a, liveRole: _r, ...language }) => language), clearGeminiApiKey: true, clearDeeplApiKey: true });
+        }
+        return 'keys kept here; setup, glossary, audio and captions relayed';
+    });
+
     await check('slides and Word files become notes, for the operator only', async () => {
         const upload = (name, body, headers = authed(token), base = BASE) => fetch(`${base}/api/admin/ai-notes/extract?name=${encodeURIComponent(name)}`, {
             method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream' }, body,
@@ -785,6 +915,33 @@ async function run() {
             await ask(operator, 'closeProducer', { channelId: channel });
         }
         return 'per-minute rate; paused time not counted';
+    });
+
+    await check('each AI service is costed at its own rate, and only OpenAI comes off the OpenAI credit', async () => {
+        if (!sfuReady) return 'skipped (no media worker)';
+        const { body: before } = await json('/api/admin/settings', { headers: authed(token) });
+        const channel = before.languages[1];
+        const patch = (body) => json('/api/admin/settings', { method: 'PATCH', headers: authed(token), body: JSON.stringify(body) });
+        await patch({ languages: before.languages.map((language) => (language.id === channel.id ? { ...language, aiService: 'deepl' } : language)), aiBalanceUsd: 10 });
+        const operator = await connect(token);
+        const transport = await ask(operator, 'createWebRtcTransport', { type: 'producer' });
+        const live = async () => (await json('/api/admin/live', { headers: authed(token) })).body;
+        const start = (await live()).aiCostUsd;
+        assert.deepEqual((await live()).aiPrices, { openai: 0.05, gemini: 0.0368, deepl: 0.07 });
+        assert.ok((await ask(operator, 'produce', {
+            transportId: transport.id, kind: 'audio', rtpParameters: opusRtp(4949), appData: { channelId: channel.id, mode: 'ai', role: 'translation' },
+        })).id);
+        try {
+            await sleep(2500);
+            const now = await live();
+            // DeepL at about $0.07 a minute: two and a half seconds is about $0.003.
+            assert.ok(now.aiCostUsd - start >= 0.0022 && now.aiCostUsd - start < 0.005, `cost rose by ${now.aiCostUsd - start}`);
+            assert.equal(now.balance.remainingUsd, 10, 'DeepL time is not taken off the OpenAI credit');
+        } finally {
+            await ask(operator, 'closeProducer', { channelId: channel.id });
+            await patch({ languages: before.languages.map(({ activePeerId: _a, liveRole: _r, ...language }) => language), aiBalanceUsd: 0 });
+        }
+        return 'DeepL priced at its rate, OpenAI credit untouched';
     });
 
     await check('a test tone is never recorded', async () => {

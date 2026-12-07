@@ -7,7 +7,7 @@ Local-network simultaneous interpretation for any kind of event: conferences, me
 ## Modes
 
 - **Human:** publishes an interpreter's microphone directly over the local WebRTC SFU. On the operator's computer, **Also broadcast the original speech on its own channel** puts the speaker's voice from a second input (for example the cable from the sound desk) on the source channel, tagged **Original** for listeners. The interpreter's mute button leaves the original playing. If the interpreter uses a phone, simply start the computer on the original channel instead.
-- **OpenAI GPT-Live (AI):** sends the source track to `gpt-live-1.1`, the voice model of the ChatGPT app, republishes the translated audio track through the local SFU, and sends synchronized captions. If the OpenAI connection drops, the app rebuilds it on its own for about two minutes; listeners hear silence instead of being disconnected while it does.
+- **AI:** translates the source into each target channel with the AI service set for that channel (below): OpenAI GPT-Live, Google Gemini Live Translate or DeepL Voice. It republishes each translated audio track through the local SFU and sends synchronized captions. If a connection drops, the app rebuilds it on its own for about two minutes; listeners hear silence instead of being disconnected while it does.
 
 In AI mode the operator can also broadcast the original speech, with captions in the original language, on the source language's channel (**Also broadcast the original speech** on the broadcast screen, on by default). Listeners who speak that language can then follow along on their phones too.
 
@@ -46,6 +46,18 @@ Every screen has a help button (a question mark) with the organiser's contacts (
 **Can't hear?** On a listener phone this button tells the operator (counted once per phone on **Live now**), reconnects straight away, and shows the listener what to check.
 
 **Phone interpreters.** **Live now** shows when a phone interpreter's access ends, with **+2 h** to extend it; the phone warns its interpreter 15 minutes before. Two interpreters can take turns on one channel: the next one starts, is offered **Ask to take over**, and the one on air taps **Hand over now**. Listeners reconnect in about a second.
+
+**AI service for each channel** (Admin, AI translation). Each channel picks who translates into it:
+
+| | OpenAI GPT-Live | Google Gemini Live Translate | DeepL Voice |
+|---|---|---|---|
+| Rough price, per minute per channel | $0.05 | about $0.037 | about $0.07 (about EUR 3.93 an hour) |
+| Kazakh | yes | yes | no, neither heard nor spoken |
+| Instructions and notes | all of them | instructions, word list and the first 3,000 characters of the notes | word list only (as a DeepL glossary) |
+| Voice | the one chosen in Admin | the speaker's own | one close to the speaker's |
+| Key | OpenAI API key | Google AI Studio key, on a project with billing on | DeepL API key on a paid plan (Voice is not in the free plan) |
+
+Each channel also has a **Word list**, one `term = translation` per line (`=`, `->`, `→` or a tab between). DeepL gets it as a glossary, made on its account when the list changes and replaced, never piled up; OpenAI and Gemini are told to follow it. Gemini and DeepL go through this app's server (`/api/realtime/relay`, a WebSocket for signed-in operators only): the screen sends the speech as 16 kHz PCM, the server holds the key and talks to the service (`lib/voice-relay.cjs`), and the translated speech and captions come back the same way. Both services drop connections on purpose (Gemini about every ten minutes, DeepL whenever it likes); the server reconnects and carries the session on (Gemini's session resumption, DeepL's reconnect token), so the screen only sees a drop it cannot recover from. A channel set to a service that cannot speak its language is flagged in Admin and the pre-service check, and refused when the broadcast starts. **Test** next to each key connects to the service without sending speech. The dashboard's cost and the budget warning price each channel at its own service's rate; only OpenAI channels come off the **OpenAI credit left** estimate. Gemini and DeepL were not yet tried against the real services when this was written.
 
 **AI translator** (in Admin). AI translation uses `gpt-live-1.1` (1.10 and earlier used `gpt-live-1`), the voice model of the ChatGPT app, with OpenAI's interpreter prompt: it listens and speaks at the same time, in one fixed **Voice** for the whole service, and translates phrases as they arrive (about $0.05 a minute per language). On long nonstop speech it can fall several seconds behind. The screen's WebRTC offer goes through this app's server (`/api/realtime/live`), which starts the session with the API key, so the key never leaves the computer; a session OpenAI ends on its own is reconnected. It reads **Instructions for the translator** (names, terms, style) and **Notes for this service** (sermon outline, slide text). **Load PowerPoint or Word** reads the text and speaker notes of a `.pptx`, or the text of a `.docx` or `.txt`, into the notes for the operator to check before saving; PDFs have to be pasted. Notes are capped at 20,000 characters. **Test OpenAI** in Admin starts a real session with the saved voice and notes (OpenAI bills 15 seconds for it); the pre-service check only looks the model up, which costs nothing. Up to 1.7 the app also offered `gpt-realtime-translate` and `gpt-realtime-2.1`; both were removed after real services, as too halting and too slow.
 

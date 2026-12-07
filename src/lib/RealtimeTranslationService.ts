@@ -1,4 +1,5 @@
-import { settingsService, type Language } from './SettingsService';
+import { settingsService, type AiService, type Language } from './SettingsService';
+import { SERVICE_LABELS, serviceConfigured, serviceOf } from './aiServices';
 import { audioCounters, lostShare, voiceService, type AudioCounters } from './VoiceService';
 import { translateNow as tr } from './i18n';
 import { clearAlerts, raiseAlert } from './alerts';
@@ -14,7 +15,12 @@ export interface TranslationUpdate {
 }
 
 interface ActiveSession {
-    peer: RTCPeerConnection;
+    /** The OpenAI leg (WebRTC); absent on Gemini and DeepL legs. */
+    peer?: RTCPeerConnection;
+    /** The Gemini or DeepL leg: a WebSocket to this app's server, which holds the key. */
+    socket?: WebSocket;
+    /** Ended for a reason a reconnect cannot fix (no key, language not offered, no credit). */
+    fatal?: boolean;
     target: Language;
     sourceTrack: MediaStreamTrack;
     outputTrack?: MediaStreamTrack;
@@ -22,6 +28,9 @@ interface ActiveSession {
     player?: HTMLAudioElement;
     translatedText: string;
     originalText: string;
+    // DeepL's provisional end of the sentence, replaced by each update until it is concluded.
+    tentativeOut: string;
+    tentativeIn: string;
     startedAt: number;
     firstOutputAt?: number;
     // Caption sentence ids: a key per OpenAI connection plus a running number, so listeners
@@ -77,6 +86,34 @@ const SILENCE_CHECK_MS = 250;
 const RESUME_AFTER_CHECKS = 2;
 // How often each OpenAI connection reports how its internet link is doing, for the dashboard.
 const LINK_REPORT_MS = 10_000;
+// How long a Gemini or DeepL leg may take to connect before the start is given up.
+const RELAY_TIMEOUT_MS = 25_000;
+// Errors from the relay that a reconnect cannot fix.
+const PERMANENT_RELAY_ERRORS = new Set(['no_key', 'unsupported', 'refused', 'out_of_credit']);
+
+// Turns the speech into 100 ms chunks of 16-bit PCM for Gemini and DeepL (public/pcm-chunker.js).
+// Served as a file of its own: the page's security policy runs scripts only from this app.
+const PCM_WORKLET_URL = '/pcm-chunker.js';
+
+/** The address of this app's relay for one Gemini or DeepL leg. */
+function relayUrl(service: AiService, source: Language, target: Language) {
+    const url = new URL('/api/realtime/relay', window.location.href);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.search = new URLSearchParams({
+        service, source: source.id, sourceLanguage: source.code, target: target.id, token: settingsService.getAdminToken() || '',
+    }).toString();
+    return url.toString();
+}
+
+/** 16-bit PCM in base64, as the relay sends it, as samples between -1 and 1. */
+function pcmSamples(base64: string) {
+    const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+    const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+    const samples = new Float32Array(pcm.length);
+    for (let index = 0; index < pcm.length; index += 1) samples[index] = pcm[index] / 0x8000;
+    return samples;
+}
+
 class RealtimeTranslationService {
     private sessions = new Map<string, ActiveSession>();
     private sourceStream: MediaStream | null = null;
@@ -113,6 +150,9 @@ class RealtimeTranslationService {
     // no-audio watchdog then tore down its stream and reconnected, all at once.
     private fillerContext: AudioContext | null = null;
     private fillerTrack: MediaStreamTrack | null = null;
+    // Shared by the Gemini and DeepL legs: one context turns the speech into 16 kHz PCM, the
+    // other plays each channel's translation into its own track.
+    private relayAudio: { capture: AudioContext; playback: AudioContext; workletReady: Promise<void> } | null = null;
 
     async start(
         sourceLanguage: Language,
@@ -124,7 +164,13 @@ class RealtimeTranslationService {
         options: { floorChannel?: boolean; onPaused?: (paused: boolean, byOperator: boolean) => void } = {},
     ) {
         if (!targets.length) throw new Error('Select at least one target language.');
-        if (!settingsService.getAdminSettings()?.openaiConfigured) throw new Error('Add an OpenAI API key in Admin settings first.');
+        // Each channel uses its own service (Admin, AI translation); each needs its key.
+        const admin = settingsService.getAdminSettings();
+        for (const service of new Set(targets.map(serviceOf))) {
+            if (serviceConfigured(admin, service)) continue;
+            const names = targets.filter((target) => serviceOf(target) === service).map((target) => target.name).join(', ');
+            throw new Error(tr('ai_service_key_missing', { service: SERVICE_LABELS[service], channels: names }));
+        }
         this.stopping = false;
         this.muted = false;
         this.pausedForSilence = false;
@@ -165,6 +211,7 @@ class RealtimeTranslationService {
         // Made now, while the click that started translation still counts as a user gesture,
         // so the audio context runs; a suspended one would send no packets either.
         this.silentTrack();
+        if (targets.some((target) => serviceOf(target) !== 'openai')) this.relayContexts();
         await Promise.all(targets.map((target) => this.startTarget(target)));
         this.startSilenceWatch(settingsService.getAdminSettings()?.aiSilencePauseMinutes ?? 0);
     }
@@ -318,6 +365,224 @@ class RealtimeTranslationService {
     }
 
     private async startTarget(target: Language) {
+        const service = serviceOf(target);
+        return service === 'openai' ? this.startOpenAiTarget(target) : this.startRelayTarget(target, service);
+    }
+
+    /** The audio contexts the Gemini and DeepL legs share, made once per broadcast. */
+    private relayContexts() {
+        if (this.relayAudio) return this.relayAudio;
+        const capture = new AudioContext({ sampleRate: 16000 });
+        const playback = new AudioContext();
+        const workletReady = capture.audioWorklet.addModule(PCM_WORKLET_URL);
+        this.relayAudio = { capture, playback, workletReady };
+        return this.relayAudio;
+    }
+
+    /**
+     * Turns a leg's transcript into caption lines on phones and the operator's screen. Each
+     * update adds `concluded` text for good and replaces the provisional `tentative` end
+     * (DeepL revises its last words as it goes; OpenAI and Gemini only add).
+     */
+    private captionFeed(session: ActiveSession, target: Language, context: StartContext, isCurrent: () => boolean) {
+        const shownTranslation = () => session.translatedText + session.tentativeOut;
+        const shownOriginal = () => session.originalText + session.tentativeIn;
+        let lastPartialAt = 0;
+        let partialTimer = 0;
+        const sendCaptions = (final: boolean) => {
+            window.clearTimeout(partialTimer);
+            partialTimer = 0;
+            if (!final) {
+                const wait = lastPartialAt + PARTIAL_CAPTION_INTERVAL_MS - performance.now();
+                // Too soon: send the newest text once the interval is up instead.
+                if (wait > 0) {
+                    partialTimer = window.setTimeout(() => { if (isCurrent()) sendCaptions(false); }, wait);
+                    return;
+                }
+                lastPartialAt = performance.now();
+            }
+            const segmentId = `${session.segmentKey}-${session.segment}`;
+            voiceService.sendTranslationText(target.id, {
+                segmentId, text: shownTranslation(), originalText: shownOriginal(), final,
+            });
+            if (this.floorChannel && this.captionLead === target.id && shownOriginal()) {
+                voiceService.sendTranslationText(this.floorChannel.id, {
+                    segmentId: `${segmentId}-original`, text: shownOriginal(), originalText: '', final,
+                });
+            }
+        };
+
+        let idleTimer = 0;
+        let segmentOpenedAt = 0;
+        // Sends the current sentence as final (so phones close the line and the transcript file
+        // gets it), then starts a new one.
+        const finishSegment = () => {
+            window.clearTimeout(idleTimer);
+            idleTimer = 0;
+            // A pending partial belongs to the sentence ending now; it must not fire into the next.
+            window.clearTimeout(partialTimer);
+            partialTimer = 0;
+            segmentOpenedAt = 0;
+            if (shownTranslation() || shownOriginal()) sendCaptions(true);
+            session.translatedText = ''; session.originalText = '';
+            session.tentativeOut = ''; session.tentativeIn = '';
+            session.startedAt = performance.now(); session.firstOutputAt = undefined;
+            session.segment += 1;
+        };
+        session.flush = finishSegment;
+
+        return (kind: 'input' | 'output', concluded: string, tentative: string) => {
+            if (kind === 'output') {
+                session.translatedText += concluded;
+                session.tentativeOut = tentative;
+                // Translation is flowing again, so a later drop starts its backoff afresh.
+                if (concluded || tentative) this.reconnectAttempts.delete(target.id);
+            } else {
+                session.originalText += concluded;
+                session.tentativeIn = tentative;
+            }
+            context.onUpdate({
+                segmentId: `${session.segmentKey}-${session.segment}`,
+                targetId: target.id,
+                targetName: target.name,
+                translatedText: shownTranslation(),
+                originalText: shownOriginal(),
+                latencyMs: session.firstOutputAt ? Math.round(session.firstOutputAt - session.startedAt) : undefined,
+            });
+            sendCaptions(false);
+            window.clearTimeout(idleTimer);
+            segmentOpenedAt ||= performance.now();
+            // Quiet for a moment: finish the line, unless the original is there but its
+            // translation has not started yet (finishing then split them onto two lines), or
+            // DeepL is still revising the end of the sentence.
+            const onIdle = () => {
+                if (!isCurrent()) return;
+                const awaitingTranslation = session.originalText.trim() && !shownTranslation().trim();
+                const unsettled = Boolean(session.tentativeOut.trim());
+                if ((awaitingTranslation || unsettled) && performance.now() - segmentOpenedAt < TRANSLATION_WAIT_MS) {
+                    idleTimer = window.setTimeout(onIdle, SEGMENT_IDLE_MS);
+                    return;
+                }
+                finishSegment();
+            };
+            if (!session.tentativeOut && session.translatedText.length > SEGMENT_MAX_CHARS && SENTENCE_END.test(session.translatedText)) finishSegment();
+            else idleTimer = window.setTimeout(onIdle, SEGMENT_IDLE_MS);
+        };
+    }
+
+    /**
+     * A Gemini or DeepL leg. The speech goes to this app's server as 16 kHz PCM over a
+     * WebSocket; the translation comes back as PCM, played into a track of its own that is
+     * published on the channel like the OpenAI one.
+     */
+    private async startRelayTarget(target: Language, service: Exclude<AiService, 'openai'>) {
+        const context = this.context;
+        if (!context) throw new Error('Translation is not running.');
+        const label = SERVICE_LABELS[service];
+        context.onStatus(`Connecting ${label} ${target.name}…`);
+        const [inputTrack] = this.sourceStream?.getAudioTracks() ?? [];
+        if (!inputTrack) throw new Error('The selected input produced no audio track.');
+        const audio = this.relayContexts();
+        void audio.capture.resume().catch(() => undefined);
+        void audio.playback.resume().catch(() => undefined);
+        await audio.workletReady;
+        const sourceTrack = inputTrack.clone();
+        sourceTrack.enabled = !this.muted;
+        const session: ActiveSession = {
+            target, sourceTrack, translatedText: '', originalText: '', tentativeOut: '', tentativeIn: '', startedAt: performance.now(),
+            segmentKey: `${target.id}-${Date.now().toString(36)}`, segment: 1, flush: () => undefined,
+            abort: new AbortController(), cleanup: [],
+        };
+        this.sessions.set(target.id, session);
+        const isCurrent = () => !this.stopping && this.sessions.get(target.id) === session;
+        const feed = this.captionFeed(session, target, context, isCurrent);
+
+        // The speech, out: the worklet hands over 100 ms of PCM at a time. It runs into a muted
+        // gain so the context keeps processing it.
+        const input = audio.capture.createMediaStreamSource(new MediaStream([sourceTrack]));
+        const chunker = new AudioWorkletNode(audio.capture, 'pcm-chunker');
+        const sink = audio.capture.createGain();
+        sink.gain.value = 0;
+        input.connect(chunker).connect(sink).connect(audio.capture.destination);
+        // The translation, in: each piece is scheduled straight after the one before.
+        const output = audio.playback.createMediaStreamDestination();
+        const [outputTrack] = output.stream.getAudioTracks();
+        session.outputTrack = outputTrack;
+        const playing = new Set<AudioBufferSourceNode>();
+        let playhead = 0;
+        const play = (base64: string, rate: number) => {
+            const samples = pcmSamples(base64);
+            if (!samples.length) return;
+            const buffer = audio.playback.createBuffer(1, samples.length, rate);
+            buffer.copyToChannel(samples, 0);
+            const node = audio.playback.createBufferSource();
+            node.buffer = buffer;
+            node.connect(output);
+            // A short lead absorbs network jitter; after a pause, start again just ahead of now.
+            playhead = Math.max(playhead, audio.playback.currentTime + 0.08);
+            node.start(playhead);
+            playhead += buffer.duration;
+            playing.add(node);
+            node.onended = () => playing.delete(node);
+            session.firstOutputAt ||= performance.now();
+        };
+        session.cleanup.push(() => {
+            chunker.port.onmessage = null;
+            input.disconnect(); chunker.disconnect(); sink.disconnect();
+            playing.forEach((node) => { try { node.stop(); } catch { /* already ended */ } });
+            output.disconnect();
+        });
+
+        const socket = new WebSocket(relayUrl(service, context.sourceLanguage, target));
+        socket.binaryType = 'arraybuffer';
+        session.socket = socket;
+        chunker.port.onmessage = ({ data }) => { if (socket.readyState === WebSocket.OPEN && isCurrent()) socket.send(data as ArrayBuffer); };
+        const publish = () => voiceService.replaceTrack(target.id, outputTrack).then((replaced) => {
+            if (replaced) { context.onStatus(`${label} ${target.name} reconnected`); return; }
+            return voiceService.publishTrack(target.id, outputTrack, 'ai', context.onStatus, context.onListeners, 'translation');
+        }).catch((error) => {
+            context.onStatus(`Could not publish ${target.name}: ${error instanceof Error ? error.message : String(error)}`);
+        });
+
+        try {
+            await new Promise<void>((resolve, reject) => {
+                let settled = false;
+                const fail = (error: Error) => { if (!settled) { settled = true; window.clearTimeout(deadline); reject(error); } };
+                const deadline = window.setTimeout(() => fail(new Error(`${label} ${target.name} did not answer in time.`)), RELAY_TIMEOUT_MS);
+                session.abort.signal.addEventListener('abort', () => fail(new Error(tr('voice_stopped'))));
+                socket.onmessage = ({ data }) => {
+                    let message: { type?: string; data?: string; rate?: number; kind?: string; concluded?: string; tentative?: string; message?: string; code?: string };
+                    try { message = JSON.parse(String(data)); } catch { return; }
+                    if (message.type === 'ready') {
+                        if (!settled) { settled = true; window.clearTimeout(deadline); resolve(); }
+                        void publish();
+                    }
+                    if (message.type === 'audio' && typeof message.data === 'string') play(message.data, Number(message.rate) || 24000);
+                    if (message.type === 'transcript') feed(message.kind === 'input' ? 'input' : 'output', String(message.concluded || ''), String(message.tentative || ''));
+                    if (message.type === 'notice') context.onStatus(`${label} ${target.name}: ${message.message}`);
+                    if (message.type === 'error') {
+                        if (PERMANENT_RELAY_ERRORS.has(String(message.code))) session.fatal = true;
+                        const error = Object.assign(new Error(String(message.message || `${label} failed.`)), { permanent: session.fatal });
+                        if (!settled) fail(error);
+                        else context.onStatus(`${label} ${target.name}: ${error.message}`);
+                    }
+                };
+                socket.onclose = () => {
+                    if (!settled) return fail(new Error(`${label} ${target.name} closed the connection.`));
+                    if (!isCurrent()) return;
+                    if (session.fatal) return this.giveUp(target);
+                    this.scheduleReconnect(target.id);
+                };
+            });
+        } catch (error) {
+            // Leave nothing half-open behind if the connection fails.
+            this.closeSession(session);
+            if (this.sessions.get(target.id) === session) this.sessions.delete(target.id);
+            throw error;
+        }
+    }
+
+    private async startOpenAiTarget(target: Language) {
         const context = this.context;
         if (!context) throw new Error('Translation is not running.');
         context.onStatus(`Connecting OpenAI ${target.name}…`);
@@ -330,7 +595,7 @@ class RealtimeTranslationService {
         sourceTrack.enabled = !this.muted;
         peer.addTrack(sourceTrack, new MediaStream([sourceTrack]));
         const session: ActiveSession = {
-            peer, target, sourceTrack, translatedText: '', originalText: '', startedAt: performance.now(),
+            peer, target, sourceTrack, translatedText: '', originalText: '', tentativeOut: '', tentativeIn: '', startedAt: performance.now(),
             segmentKey: `${target.id}-${Date.now().toString(36)}`, segment: 1, flush: () => undefined,
             abort: new AbortController(), cleanup: [],
         };
@@ -370,48 +635,7 @@ class RealtimeTranslationService {
             }
         };
 
-        let lastPartialAt = 0;
-        let partialTimer = 0;
-        const sendCaptions = (final: boolean) => {
-            window.clearTimeout(partialTimer);
-            partialTimer = 0;
-            if (!final) {
-                const wait = lastPartialAt + PARTIAL_CAPTION_INTERVAL_MS - performance.now();
-                // Too soon: send the newest text once the interval is up instead.
-                if (wait > 0) {
-                    partialTimer = window.setTimeout(() => { if (isCurrent()) sendCaptions(false); }, wait);
-                    return;
-                }
-                lastPartialAt = performance.now();
-            }
-            const segmentId = `${session.segmentKey}-${session.segment}`;
-            voiceService.sendTranslationText(target.id, {
-                segmentId, text: session.translatedText, originalText: session.originalText, final,
-            });
-            if (this.floorChannel && this.captionLead === target.id && session.originalText) {
-                voiceService.sendTranslationText(this.floorChannel.id, {
-                    segmentId: `${segmentId}-original`, text: session.originalText, originalText: '', final,
-                });
-            }
-        };
-
-        let idleTimer = 0;
-        let segmentOpenedAt = 0;
-        // Sends the current sentence as final (so phones close the line and the transcript file
-        // gets it), then starts a new one.
-        const finishSegment = () => {
-            window.clearTimeout(idleTimer);
-            idleTimer = 0;
-            // A pending partial belongs to the sentence ending now; it must not fire into the next.
-            window.clearTimeout(partialTimer);
-            partialTimer = 0;
-            segmentOpenedAt = 0;
-            if (session.translatedText || session.originalText) sendCaptions(true);
-            session.translatedText = ''; session.originalText = '';
-            session.startedAt = performance.now(); session.firstOutputAt = undefined;
-            session.segment += 1;
-        };
-        session.flush = finishSegment;
+        const feed = this.captionFeed(session, target, context, isCurrent);
 
         // The internet link to OpenAI: sound lost coming back with the translation (what this
         // computer had to make up) and going out with the speech (as OpenAI reports it).
@@ -436,41 +660,8 @@ class RealtimeTranslationService {
         events.onmessage = ({ data }) => {
             try {
                 const event = JSON.parse(String(data)) as { type?: string; delta?: string; reason?: string; error?: { message?: string } };
-                const translatedType = 'session.output_transcript.delta';
-                const originalType = 'session.input_transcript.delta';
-                if (event.type === translatedType) {
-                    session.translatedText += event.delta || '';
-                    // Translation is flowing again, so a later drop starts its backoff afresh.
-                    this.reconnectAttempts.delete(target.id);
-                }
-                if (event.type === originalType) session.originalText += event.delta || '';
-                if (event.type === translatedType || event.type === originalType) {
-                    const update: TranslationUpdate = {
-                        segmentId: `${session.segmentKey}-${session.segment}`,
-                        targetId: target.id,
-                        targetName: target.name,
-                        translatedText: session.translatedText,
-                        originalText: session.originalText,
-                        latencyMs: session.firstOutputAt ? Math.round(session.firstOutputAt - session.startedAt) : undefined,
-                    };
-                    context.onUpdate(update);
-                    sendCaptions(false);
-                    window.clearTimeout(idleTimer);
-                    segmentOpenedAt ||= performance.now();
-                    // Quiet for a moment: finish the line, unless the original is there but its
-                    // translation has not started yet. Finishing then split them onto two lines.
-                    const onIdle = () => {
-                        if (!isCurrent()) return;
-                        const awaitingTranslation = session.originalText.trim() && !session.translatedText.trim();
-                        if (awaitingTranslation && performance.now() - segmentOpenedAt < TRANSLATION_WAIT_MS) {
-                            idleTimer = window.setTimeout(onIdle, SEGMENT_IDLE_MS);
-                            return;
-                        }
-                        finishSegment();
-                    };
-                    if (session.translatedText.length > SEGMENT_MAX_CHARS && SENTENCE_END.test(session.translatedText)) finishSegment();
-                    else idleTimer = window.setTimeout(onIdle, SEGMENT_IDLE_MS);
-                }
+                if (event.type === 'session.output_transcript.delta') feed('output', event.delta || '', '');
+                if (event.type === 'session.input_transcript.delta') feed('input', event.delta || '', '');
                 // GPT-Live ends a session itself at its time limit, or when a safety filter
                 // stops it. Anything but our own close is reconnected, like a dropped connection.
                 if (event.type === 'session.closed') {
@@ -517,10 +708,17 @@ class RealtimeTranslationService {
             session.player.srcObject = null;
             session.player = undefined;
         }
-        session.peer.ontrack = null;
-        session.peer.onconnectionstatechange = null;
+        if (session.peer) {
+            session.peer.ontrack = null;
+            session.peer.onconnectionstatechange = null;
+            session.peer.close();
+        }
+        if (session.socket) {
+            session.socket.onmessage = null;
+            session.socket.onclose = null;
+            session.socket.close();
+        }
         session.sourceTrack.stop();
-        session.peer.close();
     }
 
     private scheduleReconnect(targetId: string, minimumDelayMs = 0) {
@@ -540,18 +738,15 @@ class RealtimeTranslationService {
         if (this.stopping || this.pausedForSilence || !target || !context) return;
         const current = this.sessions.get(targetId);
         // A "disconnected" leg that recovered during the grace period needs nothing.
-        if (current?.peer.connectionState === 'connected') return;
+        if (current?.peer?.connectionState === 'connected') return;
+        const label = SERVICE_LABELS[serviceOf(target)];
         const attempt = (this.reconnectAttempts.get(targetId) ?? 0) + 1;
         this.reconnectAttempts.set(targetId, attempt);
         if (attempt > RECONNECT_DELAYS_MS.length) {
-            context.onStatus(`OpenAI ${target.name} could not reconnect. Switch to Human mode, or stop and start again.`);
-            // This channel is now silent for good. A status line is easy to miss mid-service.
-            raiseAlert('ai_failed', tr('ai_failed_alert', { channel: target.name }), { channelId: targetId });
-            // No OpenAI leg is open any more, so the dashboard stops counting its cost.
-            voiceService.setAiPaused([targetId], true);
-            return;
+            context.onStatus(`${label} ${target.name} could not reconnect. Switch to Human mode, or stop and start again.`);
+            return this.giveUp(target);
         }
-        context.onStatus(`OpenAI ${target.name} connection lost. Reconnecting (attempt ${attempt} of ${RECONNECT_DELAYS_MS.length})…`);
+        context.onStatus(`${label} ${target.name} connection lost. Reconnecting (attempt ${attempt} of ${RECONNECT_DELAYS_MS.length})…`);
         // Swap in silence before closing the dying connection: listeners stay connected and
         // keep receiving packets, rather than the channel ending when that track does.
         await voiceService.replaceTrack(targetId, this.silentTrack()).catch(() => false);
@@ -560,7 +755,9 @@ class RealtimeTranslationService {
         try {
             await this.startTarget(target);
         } catch (error) {
-            context.onStatus(`OpenAI ${target.name} reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+            context.onStatus(`${label} ${target.name} reconnect failed: ${error instanceof Error ? error.message : String(error)}`);
+            // No key, a language the service does not offer, no credit: trying again cannot help.
+            if (this.sessions.get(targetId)?.fatal || (error as { permanent?: boolean })?.permanent) return this.giveUp(target);
             this.scheduleReconnect(targetId);
         }
     }
@@ -580,6 +777,14 @@ class RealtimeTranslationService {
         } finally {
             peer.close();
         }
+    }
+
+    /** A channel whose AI leg cannot come back: it stays silent, and the operator is told. */
+    private giveUp(target: Language) {
+        // A status line is easy to miss mid-service.
+        raiseAlert('ai_failed', tr('ai_failed_alert', { channel: target.name }), { channelId: target.id });
+        // No leg is open any more, so the dashboard stops counting its cost.
+        voiceService.setAiPaused([target.id], true);
     }
 
     /** Ends one target's OpenAI leg, e.g. after the operator handed its channel to someone else. */
@@ -643,6 +848,9 @@ class RealtimeTranslationService {
         this.fillerTrack = null;
         void this.fillerContext?.close().catch(() => undefined);
         this.fillerContext = null;
+        void this.relayAudio?.capture.close().catch(() => undefined);
+        void this.relayAudio?.playback.close().catch(() => undefined);
+        this.relayAudio = null;
         this.muted = false;
     }
 }

@@ -18,6 +18,11 @@ const {
 const { CAPTION_IDLE_MS, TranscriptStore } = require('./lib/transcript.cjs');
 const { readSettingsFile, writeSettingsFile } = require('./lib/settings-file.cjs');
 const { LIVE_MODEL, liveSession } = require('./lib/ai-instructions.cjs');
+const {
+    SERVICE_NAMES, SERVICE_PRICES, channelCode, deeplGlossaryTarget, deeplSessionRequest, geminiSetup, glossaryEntries,
+    parseTerms, servicePrice, unsupportedSide,
+} = require('./lib/ai-services.cjs');
+const { DEEPL_API, DeepLRelay, GEMINI_URL, GeminiRelay, deeplGlossary } = require('./lib/voice-relay.cjs');
 const { checkLanguage, isKnownLanguageCode } = require('./lib/languages.cjs');
 const { DEFAULT_WARN_USD, balanceLevel, isOutOfCredit, normalizeAmount, normalizeBalance, remainingUsd } = require('./lib/ai-balance.cjs');
 // Where the operator adds OpenAI credit. Opened in the system browser from Admin.
@@ -58,10 +63,14 @@ const DYNAMIC_DNS_INTERVAL_MS = 5 * 60 * 1000;
 const WORKER_RESTART_DELAYS_MS = [1000, 2000, 5000, 10_000, 30_000];
 // How often expired interpreter sessions are looked for. Overridable so tests need not wait.
 const SESSION_SWEEP_MS = Number(process.env.LINGUA_FRANCA_SESSION_SWEEP_MS) || 30_000;
-// OpenAI's price for GPT-Live (2026): $0.05 a minute of session time per target language,
-// billed per second, transcripts included. Only used for the rough cost shown on the
-// operator's dashboard and the budget warning.
-const AI_PRICE_PER_MINUTE = 0.05;
+// Each AI service's rough price a minute per target language (lib/ai-services.cjs). Only used
+// for the cost shown on the operator's dashboard, the budget warning and the OpenAI credit
+// estimate.
+const OPENAI_PRICE_PER_MINUTE = SERVICE_PRICES.openai;
+// Where Gemini and DeepL are reached. Overridable only so the server checks can stand in for them.
+const GEMINI_WS_URL = process.env.LINGUA_FRANCA_GEMINI_URL || GEMINI_URL;
+const GEMINI_REST_URL = process.env.LINGUA_FRANCA_GEMINI_REST || 'https://generativelanguage.googleapis.com';
+const DEEPL_API_URL = process.env.LINGUA_FRANCA_DEEPL_API || DEEPL_API;
 // Captions go only to phones watching that channel, not to every connected phone.
 const CAPTION_ROOM = 'captions:';
 // Bounds what one device can hold open. A listener needs one transport (two briefly while
@@ -604,8 +613,12 @@ async function startServers(isDev) {
         if (!String(request.url || '').startsWith('/socket.io/')) return socket.destroy();
         io.engine.handleUpgrade(request, socket, head);
     };
-    httpServer.on('upgrade', forwardUpgrade);
+    // Gemini and DeepL translation streams (set up below). Operator screens only: the plain
+    // listener port never offers them.
+    let relayUpgrade = () => false;
+    httpServer.on('upgrade', (request, socket, head) => { if (!relayUpgrade(request, socket, head)) forwardUpgrade(request, socket, head); });
     listenerServer.on('upgrade', forwardUpgrade);
+    httpsServer.on('upgrade', (request, socket, head) => { relayUpgrade(request, socket, head); });
 
     const liveChannels = new Map();
     const transports = new Map();
@@ -633,7 +646,7 @@ async function startServers(isDev) {
     const pausedRecordingProducers = new Set();
     const peakListeners = new Map();
     // AI time since the app started or the dashboard was reset.
-    const usage = { aiSeconds: 0, since: Date.now() };
+    const usage = { aiSeconds: 0, aiCostUsd: 0, since: Date.now() };
     // "I can't hear" taps from phones, per channel, for the dashboard and the operator alert.
     const listenerReports = new ListenerReports();
     // Sound lost on the way to phones (Wi-Fi) and between this computer and OpenAI (internet).
@@ -703,13 +716,25 @@ async function startServers(isDev) {
         for (const info of broadcastInfo.values()) total += billedSeconds(info, now);
         return total;
     };
-    const aiCostUsd = (now = Date.now()) => aiSpentSeconds(now) / 60 * AI_PRICE_PER_MINUTE;
+    // Each broadcast is priced at its own service's rate (OpenAI, Gemini or DeepL).
+    const billedCost = (info, now = Date.now()) => billedSeconds(info, now) / 60 * servicePrice(info?.service);
+    const aiCostUsd = (now = Date.now()) => {
+        let total = usage.aiCostUsd;
+        for (const info of broadcastInfo.values()) total += billedCost(info, now);
+        return total;
+    };
+    /** Moves a broadcast's time and cost so far into the totals. */
+    const settleUsage = (info) => {
+        usage.aiSeconds += billedSeconds(info);
+        usage.aiCostUsd += billedCost(info);
+    };
     // The balance estimate counts AI time from when the operator last entered the balance,
-    // through each broadcast's balanceSince (null while paused for silence).
+    // through each broadcast's balanceSince (null while paused for silence). It is the OpenAI
+    // credit, so channels on Gemini or DeepL are not taken off it.
     const balanceRunningUsd = (info, now = Date.now()) => {
         const balance = normalizeBalance(settings.aiBalance);
-        if (!balance || !info?.balanceSince) return 0;
-        return Math.max(0, now - Math.max(info.balanceSince, balance.setAt)) / 60_000 * AI_PRICE_PER_MINUTE;
+        if (!balance || !info?.balanceSince || info.service !== 'openai') return 0;
+        return Math.max(0, now - Math.max(info.balanceSince, balance.setAt)) / 60_000 * OPENAI_PRICE_PER_MINUTE;
     };
     /** Moves a broadcast's running cost into the stored spend; `resume` is when it next counts from. */
     const chargeBalance = (info, resume = null, now = Date.now()) => {
@@ -731,7 +756,7 @@ async function startServers(isDev) {
     // Adds a finished AI broadcast's time to the running total before forgetting it.
     const endBroadcast = (channelId) => {
         audioQuality.forgetLink(channelId);
-        usage.aiSeconds += billedSeconds(broadcastInfo.get(channelId));
+        settleUsage(broadcastInfo.get(channelId));
         chargeBalance(broadcastInfo.get(channelId));
         broadcastInfo.delete(channelId);
     };
@@ -1054,7 +1079,7 @@ async function startServers(isDev) {
             for (const id of ids) {
                 const info = broadcastInfo.get(id);
                 if (info?.role !== 'translation' || !ownsChannel(id)) continue;
-                if (paused && info.billedSince) { usage.aiSeconds += billedSeconds(info); chargeBalance(info); info.billedSince = null; }
+                if (paused && info.billedSince) { settleUsage(info); chargeBalance(info); info.billedSince = null; }
                 if (!paused && !info.billedSince) { info.billedSince = Date.now(); info.balanceSince = info.billedSince; }
             }
             if (wholeBroadcast === true) {
@@ -1188,7 +1213,9 @@ async function startServers(isDev) {
                 const role = isTest ? 'test' : ROLES.includes(appData?.role) ? appData.role : appData?.mode === 'ai' ? 'translation' : 'interpreter';
                 setChannelState(channelId, appData?.mode === 'ai' && !isTest ? 'ai-active' : 'sfu-active', role);
                 const billedSince = role === 'translation' ? Date.now() : null;
-                broadcastInfo.set(channelId, { role, since: Date.now(), billedSince, balanceSince: billedSince });
+                // Priced by the service this channel was set to when it went on air.
+                const service = role === 'translation' ? (findLanguage(settings.languages, channelId)?.aiService || 'openai') : null;
+                broadcastInfo.set(channelId, { role, service, since: Date.now(), billedSince, balanceSince: billedSince });
                 startRecording(channelId, producer, role);
                 producer.on('transportclose', () => {
                     if (producers.get(channelId)?.id === producer.id) closeProducerFor(channelId);
@@ -1532,9 +1559,18 @@ async function startServers(isDev) {
             }
             if (String(patch.adminPin) === DEFAULT_PIN) return response.status(400).json({ error: 'Choose a PIN other than 1234.' });
         }
-        let openaiApiKeyEncrypted = '';
+        // The AI services' keys: [field in the request, field stored encrypted, field that clears it].
+        const keyFields = [
+            ['openaiApiKey', 'openaiApiKeyEncrypted', 'clearOpenaiApiKey'],
+            ['geminiApiKey', 'geminiKeyEncrypted', 'clearGeminiApiKey'],
+            ['deeplApiKey', 'deeplKeyEncrypted', 'clearDeeplApiKey'],
+        ];
+        const newKeys = {};
         try {
-            if (typeof patch.openaiApiKey === 'string' && patch.openaiApiKey.trim()) openaiApiKeyEncrypted = protectSecret(patch.openaiApiKey.trim());
+            for (const [field, stored] of keyFields) {
+                const value = typeof patch[field] === 'string' ? patch[field].trim() : '';
+                if (value) newKeys[stored] = protectSecret(value.slice(0, 512));
+            }
         } catch (error) { return response.status(503).json({ error: error.message }); }
 
         // Applied to a copy and saved; the live settings change only once the file has.
@@ -1562,8 +1598,10 @@ async function startServers(isDev) {
         if (patch.aiVoice !== undefined) next.aiVoice = normalizeAiVoice(patch.aiVoice);
         if (patch.aiInstructions !== undefined) next.aiInstructions = normalizeLongText(patch.aiInstructions, MAX_AI_INSTRUCTIONS);
         if (patch.aiNotes !== undefined) next.aiNotes = normalizeLongText(patch.aiNotes, MAX_AI_NOTES);
-        if (openaiApiKeyEncrypted) next.openaiApiKeyEncrypted = openaiApiKeyEncrypted;
-        if (patch.clearOpenaiApiKey === true) next.openaiApiKeyEncrypted = '';
+        for (const [, stored, clear] of keyFields) {
+            if (newKeys[stored]) next[stored] = newKeys[stored];
+            if (patch[clear] === true) next[stored] = '';
+        }
         if (!persist(response, next)) return;
         for (const key of Object.keys(settings)) delete settings[key];
         Object.assign(settings, next);
@@ -1621,8 +1659,9 @@ async function startServers(isDev) {
             }),
             totalListeners: listenerChannels.size,
             aiSeconds: Math.round(aiSeconds),
-            aiCostUsd: Math.round(aiSeconds / 60 * AI_PRICE_PER_MINUTE * 1000) / 1000,
-            aiPricePerMinute: AI_PRICE_PER_MINUTE,
+            aiCostUsd: Math.round(aiCostUsd(now) * 1000) / 1000,
+            aiPricePerMinute: OPENAI_PRICE_PER_MINUTE,
+            aiPrices: SERVICE_PRICES,
             budgetUsd: normalizeBudget(settings.aiBudgetUsd),
             // The credit-left estimate, or null when no balance was entered.
             balance: balanceView(now),
@@ -1635,7 +1674,7 @@ async function startServers(isDev) {
     // Starts the dashboard's listener peaks and AI time afresh, for an app left running between
     // events. Before, both only reset when the app restarted, so they added up across services.
     expressApp.post('/api/admin/live/reset', requireAdmin, (_request, response) => {
-        Object.assign(usage, { aiSeconds: 0, since: Date.now() });
+        Object.assign(usage, { aiSeconds: 0, aiCostUsd: 0, since: Date.now() });
         budgetAlerted = 0;
         listenerReports.clear();
         peakListeners.clear();
@@ -1699,6 +1738,22 @@ async function startServers(isDev) {
                 add('openai', upstream.ok ? 'ok' : 'fail', upstream.ok ? '' : `HTTP ${upstream.status}`);
             } catch (error) { add('openai', 'fail', error.message); }
         }
+        // Gemini and DeepL are checked when a channel uses them or a key is saved, without
+        // opening a session: Gemini looks its model up, DeepL reads the account's usage.
+        const uses = (service) => settings.languages.some((language) => language.aiService === service);
+        for (const service of ['gemini', 'deepl']) {
+            const key = serviceKey(service);
+            if (!key) { if (uses(service)) add(service, 'fail', 'not_configured'); continue; }
+            try {
+                const upstream = service === 'gemini'
+                    ? await fetchWithTimeout(`${GEMINI_REST_URL}/v1beta/models/gemini-4-live-translate`, { headers: { 'x-goog-api-key': key } }, 10_000)
+                    : await fetchWithTimeout(`${DEEPL_API_URL}/v2/usage`, { headers: { Authorization: `DeepL-Auth-Key ${key}` } }, 10_000);
+                add(service, upstream.ok ? 'ok' : 'fail', upstream.ok ? '' : `HTTP ${upstream.status}`);
+            } catch (error) { add(service, 'fail', error.message); }
+        }
+        // A channel set to a service that cannot speak its language would fail when it starts.
+        const mismatched = settings.languages.filter((language) => unsupportedSide(language.aiService, null, language));
+        if (mismatched.length) add('ai_services', 'fail', mismatched.map((language) => `${language.name}: ${SERVICE_NAMES[language.aiService]}`).join(', '));
         response.json({ checks, at: Date.now() });
     });
 
@@ -1736,6 +1791,110 @@ async function startServers(isDev) {
         } catch (error) { response.status(500).json({ error: `Could not open the folder: ${error.message}` }); }
     });
 
+    // AI translation through Google Gemini or DeepL. The operator's screen opens a WebSocket
+    // here and streams the speech as 16 kHz PCM; this server holds the key, talks to the service
+    // (lib/voice-relay.cjs) and sends back the translated speech and captions.
+    const { WebSocketServer } = require('ws');
+    const relaySockets = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+    // DeepL glossaries made from each channel's word list, reused while the list is unchanged.
+    const deeplGlossaries = new Map();
+    const RELAY_PATH = '/api/realtime/relay';
+    const serviceKey = (service) => revealSecret(service === 'gemini' ? settings.geminiKeyEncrypted : settings.deeplKeyEncrypted);
+    const unsupportedMessage = (service, side, source, target) => (side === 'target'
+        ? `${SERVICE_NAMES[service]} cannot speak ${target.name}. Choose another AI service for ${target.name} in Admin, AI translation.`
+        : `${SERVICE_NAMES[service]} cannot understand ${source.name || source.code}. Choose another AI service for ${target.name} in Admin, AI translation.`);
+
+    /** A Gemini or DeepL relay for one channel, or { error } when it cannot be made. */
+    const createRelay = async (service, source, target, notice = () => undefined) => {
+        if (!['gemini', 'deepl'].includes(service)) return { error: 'Unknown AI service.' };
+        const side = unsupportedSide(service, source?.code ? source : null, target);
+        if (side) return { error: unsupportedMessage(service, side, source, target), code: 'unsupported' };
+        const apiKey = serviceKey(service);
+        if (!apiKey) return { error: `Save the ${SERVICE_NAMES[service]} API key in Admin, AI translation, first.`, code: 'no_key' };
+        const terms = parseTerms(target.aiTerms);
+        if (service === 'gemini') {
+            return {
+                relay: new GeminiRelay({
+                    apiKey, url: GEMINI_WS_URL,
+                    setupFor: (resume, extended) => geminiSetup({ target, instructions: settings.aiInstructions, notes: settings.aiNotes, terms, resume, extended }),
+                }),
+            };
+        }
+        let glossaryId = '';
+        if (terms.length && source?.code) {
+            try {
+                glossaryId = await deeplGlossary({
+                    apiKey, api: DEEPL_API_URL, cache: deeplGlossaries, channelId: target.id,
+                    sourceLang: channelCode(source).split('-')[0], targetLang: deeplGlossaryTarget(target), entries: glossaryEntries(terms),
+                });
+            } catch (error) { notice(`The word list was not sent to DeepL: ${error.message}`); }
+        }
+        return { relay: new DeepLRelay({ apiKey, api: DEEPL_API_URL, sessionBody: deeplSessionRequest({ source, target, glossaryId }) }) };
+    };
+
+    const channelOrCode = (id, code) => findLanguage(settings.languages, String(id || '').slice(0, 80))
+        || (code ? { id: '', code: String(code).slice(0, 16), name: '', aiTerms: '' } : null);
+
+    const startRelay = async (client, params) => {
+        const send = (message) => { if (client.readyState === client.OPEN) client.send(JSON.stringify(message)); };
+        const target = channelOrCode(params.get('target'), params.get('targetLanguage'));
+        const source = channelOrCode(params.get('source'), params.get('sourceLanguage'));
+        if (!target) { send({ type: 'error', message: 'That channel no longer exists.', code: 'failed' }); return client.close(); }
+        const made = await createRelay(String(params.get('service') || ''), source, target, (message) => send({ type: 'notice', message }));
+        if (made.error) { send({ type: 'error', message: made.error, code: made.code || 'failed' }); return client.close(); }
+        const { relay } = made;
+        if (client.readyState !== client.OPEN) return;
+        relay.on('ready', () => send({ type: 'ready' }));
+        relay.on('audio', (pcm, rate) => send({ type: 'audio', rate, data: pcm.toString('base64') }));
+        relay.on('transcript', (update) => send({ type: 'transcript', ...update }));
+        relay.on('error', ({ message, code }) => send({ type: 'error', message, code }));
+        relay.on('end', () => { if (client.readyState === client.OPEN) client.close(); });
+        // The speech arrives as binary frames of 16-bit samples.
+        client.on('message', (data, isBinary) => { if (isBinary && Buffer.isBuffer(data) && data.length % 2 === 0) relay.sendAudio(data); });
+        client.on('close', () => relay.close());
+        client.on('error', () => relay.close());
+        await relay.start();
+    };
+
+    relayUpgrade = (request, socket, head) => {
+        const url = new URL(request.url || '/', 'http://localhost');
+        if (url.pathname !== RELAY_PATH) return false;
+        // A WebSocket cannot carry the Authorization header, so the operator's token is in the address.
+        if (!isAllowedOriginHeader(request.headers.origin, settings) || !isAdminToken(url.searchParams.get('token') || '')) {
+            socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            return true;
+        }
+        relaySockets.handleUpgrade(request, socket, head, (client) => {
+            startRelay(client, url.searchParams).catch((error) => {
+                console.error('Translation relay failed:', error);
+                try { client.close(); } catch { /* already closed */ }
+            });
+        });
+        return true;
+    };
+
+    // Admin's Test button for Gemini or DeepL: connects to the service as a real broadcast
+    // would and closes again as soon as it answers. No speech is sent.
+    expressApp.post('/api/admin/ai-test', requireAdmin, async (request, response) => {
+        const service = String(request.body?.service || '');
+        const target = settings.languages.find((language) => !unsupportedSide(service, null, language))
+            || settings.languages[0];
+        const source = settings.languages.find((language) => language.id !== target?.id) || target;
+        if (!target) return response.status(400).json({ error: 'Add a channel first.' });
+        const made = await createRelay(service, source, target);
+        if (made.error) return response.status(made.code === 'no_key' ? 409 : 400).json({ error: made.error });
+        const outcome = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve({ error: `${SERVICE_NAMES[service]} did not answer in time.` }), 20_000);
+            made.relay.once('ready', () => { clearTimeout(timer); resolve({ ok: true }); });
+            made.relay.once('error', ({ message }) => { clearTimeout(timer); resolve({ error: message }); });
+            made.relay.once('end', () => { clearTimeout(timer); resolve({ error: `${SERVICE_NAMES[service]} closed the connection.` }); });
+            void made.relay.start();
+        });
+        made.relay.close();
+        if (outcome.error) return response.status(502).json({ error: outcome.error });
+        response.json({ ok: true, channel: target.name });
+    });
+
     // AI translation (GPT-Live) is connected through this server, so the API key never leaves
     // this computer: the screen sends its WebRTC offer here, the session starts with the key,
     // and OpenAI's answer goes back. Creating a session bills its first 15 seconds up front.
@@ -1751,6 +1910,7 @@ async function startServers(isDev) {
             sourceLanguage: channel(request.body?.sourceChannel, request.body?.sourceLanguage),
             targetLanguage: channel(request.body?.targetChannel, request.body?.targetLanguage || 'en'),
             voice: settings.aiVoice, instructions: settings.aiInstructions, notes: settings.aiNotes,
+            terms: parseTerms(channel(request.body?.targetChannel, '').aiTerms),
         });
         try {
             const upstream = await fetchWithTimeout('https://api.openai.com/v1/live/sessions', {

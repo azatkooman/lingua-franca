@@ -1,10 +1,17 @@
 import { realtimeSocket } from './realtimeSocket';
 
+/** The service that translates into a channel in AI mode. */
+export type AiService = 'openai' | 'gemini' | 'deepl';
+
 export interface Language {
     id: string;
     name: string;
     code: string;
     description: string;
+    /** Operator only: which AI service translates into this channel (OpenAI when unset). */
+    aiService?: AiService;
+    /** Operator only: the channel's word list, one "term = translation" per line. */
+    aiTerms?: string;
     activePeerId?: 'sfu-active' | 'ai-active';
     /** What a live channel carries; 'original' is the speaker's own voice with captions. */
     liveRole?: 'original' | 'translation' | 'interpreter';
@@ -80,6 +87,8 @@ export const OPENAI_BILLING_URL = 'https://platform.openai.com/settings/organiza
 /** Operator-only configuration, fetched separately once an admin session exists. */
 export interface AdminSettings extends AppSettings {
     openaiConfigured: boolean;
+    geminiConfigured: boolean;
+    deeplConfigured: boolean;
     preferredAddress: string;
     recordingEnabled: boolean;
     transcriptsEnabled: boolean;
@@ -109,7 +118,8 @@ export interface AdminSettings extends AppSettings {
 
 /** One check in the pre-service list. */
 export interface PreflightCheck {
-    id: 'admin_pin' | 'settings_file' | 'media' | 'listener_port' | 'network' | 'certificate' | 'microphone' | 'secure_storage' | 'disk' | 'openai';
+    id: 'admin_pin' | 'settings_file' | 'media' | 'listener_port' | 'network' | 'certificate' | 'microphone' | 'secure_storage' | 'disk' | 'openai'
+        | 'gemini' | 'deepl' | 'ai_services';
     status: 'ok' | 'warn' | 'fail';
     detail: string;
 }
@@ -472,6 +482,22 @@ class SettingsService {
     async setAiBalance(aiBalanceUsd: number) { await this.patchAdminSettings({ aiBalanceUsd }); }
     async setAiBalanceWarning(aiBalanceWarnUsd: number) { await this.patchAdminSettings({ aiBalanceWarnUsd }); }
     async setSilencePause(aiSilencePauseMinutes: number) { await this.patchAdminSettings({ aiSilencePauseMinutes }); }
+    async setServiceKey(service: 'gemini' | 'deepl', key: string) {
+        await this.patchAdminSettings(service === 'gemini' ? { geminiApiKey: key } : { deeplApiKey: key });
+    }
+    async clearServiceKey(service: 'gemini' | 'deepl') {
+        await this.patchAdminSettings(service === 'gemini' ? { clearGeminiApiKey: true } : { clearDeeplApiKey: true });
+    }
+    /** Sets a channel's AI service and word list; the rest of the channel is unchanged. */
+    async setChannelAi(id: string, change: { aiService?: AiService; aiTerms?: string }) {
+        const languages = this.admin?.languages || this.settings.languages;
+        await this.patchAdminSettings({ languages: languages.map((language) => (language.id === id ? { ...language, ...change } : language)) });
+    }
+    /** Connects to Gemini or DeepL as a broadcast would, without sending speech. */
+    async testAiService(service: 'gemini' | 'deepl') {
+        const response = await this.adminRequest('/api/admin/ai-test', { method: 'POST', body: JSON.stringify({ service }) });
+        return response.json() as Promise<{ ok: true; channel: string }>;
+    }
     async setAiStyle(style: Partial<Pick<AdminSettings, 'aiVoice' | 'aiInstructions' | 'aiNotes'>>) {
         await this.patchAdminSettings(style);
     }

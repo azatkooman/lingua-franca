@@ -17,6 +17,9 @@ const LABEL: Record<PreflightCheck['id'], TranslationKey> = {
     secure_storage: 'pf_secure_storage',
     disk: 'pf_disk',
     openai: 'pf_openai',
+    gemini: 'pf_gemini',
+    deepl: 'pf_deepl',
+    ai_services: 'pf_ai_services',
 };
 
 // What to do about a check that did not pass. Absent for a pass.
@@ -37,6 +40,9 @@ const ADVICE: Partial<Record<`${PreflightCheck['id']}_${'warn' | 'fail'}`, Trans
     disk_fail: 'pf_disk_fail',
     openai_warn: 'pf_openai_warn',
     openai_fail: 'pf_openai_fail',
+    gemini_fail: 'pf_gemini_fail',
+    deepl_fail: 'pf_deepl_fail',
+    ai_services_fail: 'pf_ai_services_fail',
 };
 
 const ICON = { ok: CheckCircle2, warn: AlertTriangle, fail: XCircle };
@@ -80,7 +86,7 @@ export default function PreflightCard({ settings }: { settings: AdminSettings })
 
     const detail = (check: PreflightCheck) => {
         if (check.id === 'disk' && /^\d+$/.test(check.detail)) return t('pf_disk_free', { size: (Number(check.detail) / 1024 ** 3).toFixed(1) });
-        if (check.id === 'openai' && check.detail === 'not_configured') return '';
+        if (['openai', 'gemini', 'deepl'].includes(check.id) && check.detail === 'not_configured') return '';
         if (check.id === 'settings_file') return '';
         return check.detail;
     };

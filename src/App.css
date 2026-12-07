@@ -50,7 +50,9 @@ h1 {
   display: flex;
   flex-direction: column;
   position: relative;
-  overflow: hidden;
+  /* clip, not hidden: hidden made this a scroll box, so Admin's tab column could not stay
+     in view while the page scrolled. */
+  overflow: clip;
 }
 
 /* Common Page Styles */

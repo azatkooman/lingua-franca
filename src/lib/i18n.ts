@@ -59,6 +59,14 @@ const en = {
 
     // Admin
     admin_title: 'Admin Dashboard',
+    admin_sections: 'Admin sections',
+    admin_tab_service: 'Service',
+    admin_tab_languages: 'Languages and event',
+    admin_tab_ai: 'AI translation',
+    admin_tab_recordings: 'Recordings',
+    admin_tab_setup: 'Setup',
+    admin_tab_attention: 'Needs attention',
+    listener_link_title: 'Listener link and QR code',
     languages_title: 'Language Channels',
     lang_name: 'Language Name',
     lang_desc: 'Description',
@@ -517,6 +525,14 @@ const ru: Record<TranslationKey, string> = {
 
     // Admin
     admin_title: 'Панель Администратора',
+    admin_sections: 'Разделы панели',
+    admin_tab_service: 'Служение',
+    admin_tab_languages: 'Языки и мероприятие',
+    admin_tab_ai: 'ИИ-перевод',
+    admin_tab_recordings: 'Записи',
+    admin_tab_setup: 'Настройка',
+    admin_tab_attention: 'Требует внимания',
+    listener_link_title: 'Ссылка и QR-код для слушателей',
     languages_title: 'Каналы Перевода',
     lang_name: 'Название Языка',
     lang_desc: 'Описание',
@@ -968,6 +984,14 @@ const kk: Record<TranslationKey, string> = {
 
     // Admin
     admin_title: 'Әкімші панелі',
+    admin_sections: 'Панель бөлімдері',
+    admin_tab_service: 'Қызмет',
+    admin_tab_languages: 'Тілдер мен іс-шара',
+    admin_tab_ai: 'ЖИ аудармасы',
+    admin_tab_recordings: 'Жазбалар',
+    admin_tab_setup: 'Баптау',
+    admin_tab_attention: 'Назар аудару керек',
+    listener_link_title: 'Тыңдаушыларға сілтеме мен QR-код',
     languages_title: 'Аударма арналары',
     lang_name: 'Тіл атауы',
     lang_desc: 'Сипаттама',

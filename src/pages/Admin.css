@@ -340,8 +340,9 @@ textarea.custom-input {
     gap: 1rem;
 }
 
-.admin-sign-out {
+.page-header .admin-sign-out {
     width: auto;
+    flex: 0 0 auto;
     padding: 0.6rem 1rem;
 }
 
@@ -656,4 +657,104 @@ textarea.custom-input {
     display: flex;
     gap: 0.75rem;
     flex-wrap: wrap;
+}
+
+/* Tabs: a column on the left on a computer, a scrolling row on top on a narrow screen. */
+.page-container.admin-page {
+    max-width: 920px;
+}
+
+.admin-layout {
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    gap: 1.5rem;
+    align-items: start;
+}
+
+.admin-tabs {
+    position: sticky;
+    top: 1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+}
+
+.admin-tab {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    width: 100%;
+    padding: 0.7rem 0.9rem;
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.admin-tab:hover {
+    background: var(--surface-2);
+}
+
+.admin-tab.active {
+    background: var(--surface-1);
+    border-color: var(--border);
+    color: var(--primary);
+    font-weight: 600;
+}
+
+.admin-tab:focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+.admin-tab-dot {
+    width: 0.55rem;
+    height: 0.55rem;
+    border-radius: 50%;
+    margin-left: auto;
+    flex-shrink: 0;
+    background: #f59e0b;
+}
+
+.admin-tab-dot.danger {
+    background: var(--danger);
+}
+
+.admin-panel[hidden] {
+    display: none !important;
+}
+
+@media (max-width: 760px) {
+    .admin-layout {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 1rem;
+    }
+
+    .admin-tabs {
+        position: static;
+        flex-direction: row;
+        overflow-x: auto;
+        scrollbar-width: none;
+        margin: 0 -0.25rem;
+        padding: 0 0.25rem 0.25rem;
+    }
+
+    .admin-tabs::-webkit-scrollbar {
+        display: none;
+    }
+
+    .admin-tab {
+        width: auto;
+        flex-shrink: 0;
+        white-space: nowrap;
+    }
+
+    .admin-tab-dot {
+        margin-left: 0.1rem;
+    }
 }

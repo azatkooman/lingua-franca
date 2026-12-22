@@ -11,7 +11,7 @@ Local-network simultaneous interpretation for any kind of event: conferences, me
 
 In AI mode the operator can also broadcast the original speech, with captions in the original language, on the source language's channel (**Also broadcast the original speech** on the broadcast screen, on by default). Listeners who speak that language can then follow along on their phones too.
 
-OpenAI is the only translation provider. Human mode is the fallback if the internet or OpenAI is unavailable. (An earlier text fallback built on browser speech recognition plus Gemini or MyMemory was removed: speech recognition does not work inside the desktop app, and it needed the internet anyway. Settings from it, including any saved Gemini key, are deleted from the settings file on first launch.)
+Human mode is the fallback if the internet or the AI service is unavailable. (An earlier text fallback built on browser speech recognition plus Gemini or MyMemory was removed: speech recognition does not work inside the desktop app, and it needed the internet anyway. Settings from it, including the Gemini key it saved, are deleted from the settings file on first launch. The Gemini key you add in Admin today is separate and is kept.)
 
 ## Listener screen
 

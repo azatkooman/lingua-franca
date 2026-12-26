@@ -250,3 +250,7 @@ Installers are not committed to the repository. The **Windows build** GitHub Act
 Every release needs one `.exe` and one `.dmg`: the download buttons on azatkooman.org look for them in the latest release.
 
 You can also build the Windows installer locally with `npm run electron:build:win` and publish the output from `release`.
+
+## License
+
+Lingua Franca is open source under the [MIT License](LICENSE). The Outfit typeface has its own license, the [SIL Open Font License](src/assets/fonts/OFL.txt).

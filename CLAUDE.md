@@ -37,7 +37,7 @@ LINGUA_FRANCA_WORKER_BIN="$PWD/node_modules/mediasoup/worker/out/Release/mediaso
 - **Saved settings** must survive an update. Give new settings a default in `lib/settings.cjs` and test old files.
 - **New runtime files** outside `dist`, `lib` and `desktop` must be added to `build.files` in `package.json`, or the packaged app will not have them.
 - **README:** update it in the same change when behavior changes.
-- Windows is the real target. The Mac build is for demos and development.
+- The app is offered for Windows and for Macs with an Apple chip. CI builds and tests only the Windows version, so test the Mac build by hand before a release.
 
 ## Git
 

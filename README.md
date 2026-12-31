@@ -125,8 +125,9 @@ npm run electron:build:mac
 ```
 
 This packages the app, signs it, and only then wraps it in a DMG, in that order on purpose.
-electron-builder skips signing when no Developer ID is installed, and an unsigned arm64 bundle
-will not launch at all, so building the DMG in a single pass seals an app that cannot run.
+The script does all the signing itself and turns off electron-builder's own certificate search,
+which would also pick up a personal Apple Development certificate. An unsigned arm64 bundle will
+not launch at all, so building the DMG in a single pass would seal an app that cannot run.
 
 If a **Developer ID Application** identity is in the keychain the script uses it. Otherwise it
 falls back to an ad-hoc signature, which runs fine locally but is neither trusted by Gatekeeper
